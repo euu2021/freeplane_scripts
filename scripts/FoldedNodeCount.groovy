@@ -1,7 +1,7 @@
 // Copyright (C) 2026  euu2021 (Github)
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Discussion thread: https://github.com/freeplane/freeplane/discussions/2956
-// Version: 1.0
+// Version: 1.1
 
 /*
  * Folded node count -- shows how many nodes are hidden inside a folded branch,
@@ -27,11 +27,21 @@
  * Subtree sizes are cached and invalidated along the ancestor chain when nodes
  * are inserted, deleted or moved. On a map with 22,177 nodes the painting cost
  * measured about 1.6 ms per repaint.
+ *
+ * CHANGELOG
+ * ---------
+ *   1.1 (2026-11-28)
+ *       Fixed badges shrinking to a sliver with the number spilling out of them,
+ *       which happened at some zoom levels once the map overview had been painted.
+ *       Run the script twice (off, then on) to pick up the fix in a running session.
+ *   1.0 (2026-07-27)
+ *       First public version.
  */
 
 import groovy.transform.CompileStatic
 
 import java.awt.Color
+import java.awt.Component
 import java.awt.Font
 import java.awt.FontMetrics
 import java.awt.Graphics2D
@@ -49,6 +59,7 @@ import org.freeplane.features.map.NodeModel
 import org.freeplane.features.map.NodeMoveEvent
 import org.freeplane.features.mode.Controller
 import org.freeplane.view.swing.map.FoldingMark
+import org.freeplane.view.swing.map.MainView
 import org.freeplane.view.swing.map.NodeView
 
 @CompileStatic
@@ -125,10 +136,14 @@ class FoldedCountDrawable implements InvocationHandler {
         return cached
     }
 
-    private FontMetrics metrics(Graphics2D g, Font f) {
+    // Metrics come from the component, never from the Graphics being painted on: a Graphics
+    // carries the transform of whatever is painting (the map overview scales by ~0.02), and
+    // integer metrics measured under such a transform round every advance to 0. Cached once,
+    // that zero width then shrank the badge to a sliver in the map itself.
+    private FontMetrics metrics(Component c, Font f) {
         FontMetrics cached = metricsCache.get(f)
         if (cached == null) {
-            cached = g.getFontMetrics(f)
+            cached = c.getFontMetrics(f)
             metricsCache.put(f, cached)
         }
         return cached
@@ -165,7 +180,7 @@ class FoldedCountDrawable implements InvocationHandler {
             boolean hover = markW >= markH
             if (hover) originalDraw.invokeWithArguments(g, nodeView, mark)
 
-            def mainView = nodeView.getMainView()
+            MainView mainView = nodeView.getMainView()
             int mainH = mainView.getHeight()
             Rectangle clip = g.getClipBounds()
             int clipRight = clip == null ? markX + 999 : (int) clip.getX() + (int) clip.getWidth() - 1
@@ -196,7 +211,7 @@ class FoldedCountDrawable implements InvocationHandler {
             int fontSize = Math.max(7, Math.min((int) (nodeFont.getSize() * 0.78d),
                     Math.min(mainH - 4, safeH - 4)))
             Font f = font(nodeFont, fontSize)
-            FontMetrics fm = metrics(g, f)
+            FontMetrics fm = metrics(mainView, f)
             String label = labelOf(count, false)
             int textWidth = fm.stringWidth(label)
             if (textWidth + 6 > available) {
@@ -205,7 +220,7 @@ class FoldedCountDrawable implements InvocationHandler {
                 while (textWidth + 6 > available && fontSize > 7) {
                     fontSize--
                     f = font(nodeFont, fontSize)
-                    fm = metrics(g, f)
+                    fm = metrics(mainView, f)
                     textWidth = fm.stringWidth(label)
                 }
             }
