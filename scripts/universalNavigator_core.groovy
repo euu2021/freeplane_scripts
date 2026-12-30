@@ -1,7 +1,7 @@
 // Copyright (C) 2026  euu2021 (Github)
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Discussion thread: https://github.com/freeplane/freeplane/discussions/2760
-// Version: 1.0
+// Version: 1.1
 
 // Universal Navigator - core
 //
@@ -14,6 +14,14 @@
 // remembers the jumps it made itself.
 //
 // Categories are pluggable: see buildCategories() at the bottom.
+//
+// CHANGELOG
+// ---------
+//   1.1 (2026-12-30)
+//       Space now goes to the selected entry, same as Enter, so the whole gesture
+//       (Ctrl+Tab, Tab, Space) can be done with one hand.
+//   1.0 (2026-08-20)
+//       First public version.
 
 import groovy.json.JsonBuilder
 import groovy.json.JsonSlurper
@@ -2250,8 +2258,8 @@ void showNavigator(Map store, List categories) {
             headerTabs.add(tab)
         }
         // What the window answers to, said once rather than printed on every tab.
-        String info = categories.size() > 1 ? '← →  tabs      Tab  older      label or Enter  go'
-                                            : 'Tab  older      label or Enter  go'
+        String info = categories.size() > 1 ? '← →  tabs      Tab  older      label, Space or Enter  go'
+                                            : 'Tab  older      label, Space or Enter  go'
         if (listContext.mapLabel) info = info + (info ? '      ' : '') + listContext.mapLabel
         if (pendingPrefix[0] != null) info = info + '        ' + pendingPrefix[0] + '…'
         headerInfo.text = info
@@ -2346,7 +2354,7 @@ void showNavigator(Map store, List categories) {
     /**
      * Binds a key plain AND with Ctrl held.
      *
-     * The window no longer needs the modifier for anything -- Enter commits -- but the way IN
+     * The window no longer needs the modifier for anything -- Space or Enter commits -- but the way IN
      * is still Ctrl+Tab, so for a moment after it opens the modifier is very likely still
      * down. Accepting both spellings costs one line and means a key pressed a fraction too
      * early is not simply swallowed.
@@ -2441,7 +2449,8 @@ void showNavigator(Map store, List categories) {
     }
 
     /**
-     * Enter commits, and nothing else does.
+     * Space or Enter commits the selection. Space is there for the left hand: it is already on
+     * Ctrl+Tab, and reaching Enter from there takes the other one.
      *
      * This used to be "release Ctrl", the Alt+Tab gesture. That fitted a window whose only
      * job was to confirm a choice already made before it opened -- but this one is a mind map
@@ -2450,7 +2459,7 @@ void showNavigator(Map store, List categories) {
      * to be registered twice and made the clicks unreachable: letting go to grab the mouse
      * committed instead.
      */
-    bindWithAndWithoutCtrl(KeyEvent.VK_ENTER, 'activate') {
+    Closure commitSelection = {
         if (selectedCrumb[0] >= 0) {
             def target = ((List) crumbs.targets)[selectedCrumb[0]]
             if (target != null) activateCrumb(target)   // disposes the frame itself
@@ -2458,6 +2467,8 @@ void showNavigator(Map store, List categories) {
         }
         activateSelected()
     }
+    bindWithAndWithoutCtrl(KeyEvent.VK_ENTER, 'activate', commitSelection)
+    bindWithAndWithoutCtrl(KeyEvent.VK_SPACE, 'activateBySpace', commitSelection)
 
     frame.addWindowFocusListener(new WindowAdapter() {
         @Override
