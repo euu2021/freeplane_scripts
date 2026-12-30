@@ -23,6 +23,7 @@
 //   1.2 (2026-12-30)
 //       Find an entry by its title, with Ctrl+F or Shift+letter. Case and accents are
 //       ignored. Ctrl+F used to be another spelling of the label F; F alone still jumps.
+//       Going to an entry of Recent nodes or Recently edited centers it in the map view.
 //   1.1 (2026-12-30)
 //       Space now goes to the selected entry, same as Enter, so the whole gesture
 //       (Ctrl+Tab, Tab, Space) can be done with one hand.
@@ -763,6 +764,9 @@ void activateAnyNode(Map store, NavItem item) {
         jumpInTo(target.map.rootNode)
     }
     selectNode(target)
+    // Selecting alone scrolls just enough to bring the node in, which leaves it at whatever
+    // edge it came from. Whatever got selected, in case a filter hides the target.
+    if (c.selected != null) c.centerOnNode(c.selected)
     recordRoot(store, c.viewRoot)
 }
 
