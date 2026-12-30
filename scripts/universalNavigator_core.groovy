@@ -1,7 +1,7 @@
 // Copyright (C) 2026  euu2021 (Github)
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Discussion thread: https://github.com/freeplane/freeplane/discussions/2760
-// Version: 1.1
+// Version: 1.2
 
 // Universal Navigator - core
 //
@@ -15,8 +15,14 @@
 //
 // Categories are pluggable: see buildCategories() at the bottom.
 //
+// Find: Ctrl+F, or Shift plus the first letter of what you are after. Titles that do not match
+// are dimmed, Tab and the arrows walk the matches only, Enter goes, Escape leaves the search.
+//
 // CHANGELOG
 // ---------
+//   1.2 (2026-12-30)
+//       Find an entry by its title, with Ctrl+F or Shift+letter. Case and accents are
+//       ignored. Ctrl+F used to be another spelling of the label F; F alone still jumps.
 //   1.1 (2026-12-30)
 //       Space now goes to the selected entry, same as Enter, so the whole gesture
 //       (Ctrl+Tab, Tab, Space) can be done with one hand.
@@ -36,12 +42,15 @@ import javax.swing.*
 import javax.swing.border.CompoundBorder
 import javax.swing.border.EmptyBorder
 import javax.swing.border.MatteBorder
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 import java.awt.*
 import java.awt.event.*
 import java.awt.event.HierarchyEvent
 import java.awt.event.HierarchyListener
 import java.awt.geom.CubicCurve2D
 import java.awt.geom.RoundRectangle2D
+import java.text.Normalizer
 // Must come after java.awt.*, which would otherwise shadow List with java.awt.List.
 import java.util.List
 
@@ -1688,6 +1697,21 @@ int shortcutIndexOf(String label) {
  * definition cannot offer. setViewRoot() accepts an ancestor of the current root (verified:
  * it took the view from level 5 back to level 3), so activating a crumb is a plain jump in.
  */
+/** Lower case, no accents, single spaces: what titles and the search text are compared as. */
+String searchable(String text) {
+    return Normalizer.normalize(text ?: '', Normalizer.Form.NFD).replaceAll('\\p{M}+', '')
+            .toLowerCase(Locale.ROOT).replaceAll('\\s+', ' ').trim()
+}
+
+/** Positions of the titles that contain every word of the query, in any order. */
+List<Integer> searchMatches(List<NavItem> items, String query) {
+    List<String> words = searchable(query).split(' ').findAll { it }
+    return items.findIndexValues { NavItem item ->
+        String title = searchable(item.title)
+        words.every { title.contains(it) }
+    }.collect { it as Integer }
+}
+
 /** Shortens a string to fit a pixel budget, with an ellipsis. */
 String fitToWidth(String text, FontMetrics metrics, int maxPixels) {
     if (metrics.stringWidth(text) <= maxPixels) return text
@@ -1828,7 +1852,8 @@ Map buildBreadcrumbs(Map colors, int availableWidth, Closure onPick) {
  */
 JComponent buildMinimapView(Map colors, Closure rootProvider, Map minimapState,
                             Closure selectedKeyProvider, Closure digitOffsetProvider,
-                            Closure pendingPrefixProvider, Closure onPick, Closure onActivate) {
+                            Closure pendingPrefixProvider, Closure matchedKeysProvider, Closure searchingProvider,
+                            Closure onPick, Closure onActivate) {
     final Color background = colors.background
     final Color foreground = colors.foreground
     final Color linkColor = new Color(foreground.getRed(), foreground.getGreen(), foreground.getBlue(), 105)
@@ -1894,6 +1919,8 @@ JComponent buildMinimapView(Map colors, Closure rootProvider, Map minimapState,
             }
 
             String pending = (String) pendingPrefixProvider.call()
+            // Null when no search is narrowing the entries down.
+            Set matchedKeys = (Set) matchedKeysProvider.call()
             Composite fullyOpaque = g2.getComposite()
             Map[] selectedBox = new Map[1]
             ((List) laid.boxes).each { box ->
@@ -1902,6 +1929,9 @@ JComponent buildMinimapView(Map colors, Closure rootProvider, Map minimapState,
                 // Without this the first keystroke looks like it did nothing at all.
                 boolean reachable = (pending == null) ||
                         (box.digit != null && ((String) box.digit).startsWith(pending))
+                // Dimmed rather than removed: the drawing keeps its shape while you type, so
+                // a match is found where it always sits, among its neighbours.
+                if (matchedKeys != null && !matchedKeys.contains(box.key)) reachable = false
                 g2.setComposite(reachable ? fullyOpaque
                         : AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.25f))
                 if (box.junction) {
@@ -1921,7 +1951,8 @@ JComponent buildMinimapView(Map colors, Closure rootProvider, Map minimapState,
                     g2.setColor((Color) box.heat)
                     g2.fillRect(bx, by, stripeWidth, bh)
                     g2.setClip(previousClip)
-                    if (box.digit) {
+                    // No labels while searching: the keys are text then, and would not jump.
+                    if (box.digit && !searchingProvider.call()) {
                         // Centred in the stripe: it belongs to the box, not to the title, and
                         // sitting inside the colour is what says so without a separator.
                         g2.setFont(labelFont)
@@ -2079,6 +2110,8 @@ void showNavigator(Map store, List categories) {
     int[] selectedCrumb = [-1] as int[]
     // First key of a two-key label, while the second is awaited. Null the rest of the time.
     String[] pendingPrefix = [null] as String[]
+    // The search. `matches` holds positions in the entries, or null while nothing is typed.
+    Map search = [open: false, matches: null, keys: null, anchor: 0]
 
     // The entries on show and which one is selected. This used to be a JList, which was both
     // the list view and the selection model; with the list view gone there is no widget left
@@ -2095,6 +2128,15 @@ void showNavigator(Map store, List categories) {
     headerTabs.border = new EmptyBorder(2, 6, 0, 8)
     JLabel headerInfo = new JLabel()
     headerInfo.border = new EmptyBorder(0, 10, 0, 0)
+    JTextField searchField = new JTextField(18)
+    searchField.visible = false
+    // BoxLayout would stretch it across the whole header.
+    searchField.maximumSize = searchField.getPreferredSize()
+    // Tab walks the matches, so it must reach the key bindings instead of moving the focus.
+    searchField.focusTraversalKeysEnabled = false
+    // FlatLaf selects everything on the first focus, and the letter that opened the search
+    // would be replaced by the second one.
+    searchField.putClientProperty('JTextField.selectAllOnFocusPolicy', 'never')
 
     // UITools.getCurrentFrame() is the Freeplane main window; the ancestor of the map view
     // is the same thing when a map is docked, and is the fallback if it ever is not.
@@ -2152,7 +2194,16 @@ void showNavigator(Map store, List categories) {
 
     JPanel headerRow = new JPanel(new BorderLayout())
     headerRow.opaque = false
-    headerRow.add(headerTabs, BorderLayout.CENTER)
+    // The field sits in the header, next to the tabs, and not in a row of its own: a new row
+    // would shrink the drawing and lay it out again every time the search opens.
+    JPanel headerLeft = new JPanel()
+    headerLeft.layout = new BoxLayout(headerLeft, BoxLayout.X_AXIS)
+    headerLeft.opaque = false
+    headerLeft.add(headerTabs)
+    headerLeft.add(searchField)
+    headerLeft.add(headerInfo)
+    headerLeft.add(Box.createHorizontalGlue())
+    headerRow.add(headerLeft, BorderLayout.CENTER)
     JPanel trimHolder = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 3))
     trimHolder.opaque = false
     // The one-entry button first, so the sweeping one is not the one under the cursor by
@@ -2203,6 +2254,7 @@ void showNavigator(Map store, List categories) {
                                           selectedKeyProvider,
                                           digitOffsetProvider,
                                           { -> pendingPrefix[0] },
+                                          { -> search.keys }, { -> search.open },
                                           selectByKey, activateSelected)
     minimapHolder[0] = minimap
     frame.add(minimap, BorderLayout.CENTER)
@@ -2260,12 +2312,20 @@ void showNavigator(Map store, List categories) {
         // What the window answers to, said once rather than printed on every tab.
         String info = categories.size() > 1 ? '← →  tabs      Tab  older      label, Space or Enter  go'
                                             : 'Tab  older      label, Space or Enter  go'
+        info = info + '      Ctrl+F or Shift+letter  find'
+        if (search.open) {
+            info = 'Tab  next match      Enter  go      Esc  leave search'
+            if (search.matches != null) {
+                int found = ((List) search.matches).size()
+                info = (found == 0 ? 'no match' : found + ' of ' + entries.size()) + '      ' + info
+            }
+        }
         if (listContext.mapLabel) info = info + (info ? '      ' : '') + listContext.mapLabel
         if (pendingPrefix[0] != null) info = info + '        ' + pendingPrefix[0] + '…'
         headerInfo.text = info
         headerInfo.foreground = tabIdleForeground
         headerInfo.font = headerInfo.font.deriveFont(Font.PLAIN, 11f)
-        headerTabs.add(headerInfo)
+        headerTabs.maximumSize = headerTabs.getPreferredSize()
         headerTabs.revalidate()
         headerTabs.repaint()
     }
@@ -2284,6 +2344,28 @@ void showNavigator(Map store, List categories) {
         minimap.repaint()
     }
 
+    /** Matches the entries on show against the field, and selects the most recent match. */
+    Closure applySearch = { ->
+        String query = search.open ? searchField.text : ''
+        if (!searchable(query)) {
+            search.matches = null
+            search.keys = null
+            if (cursor[0] < 0) selectIndex(Math.min((int) search.anchor, entries.size() - 1))
+        } else {
+            List<Integer> found = searchMatches(entries, query)
+            search.matches = found
+            search.keys = found.collect { entries[it].key() } as Set
+            selectedCrumb[0] = -1
+            crumbs.highlight(-1)
+            // Nothing found, nothing selected: Enter must not go to a leftover choice.
+            cursor[0] = -1
+            if (found) selectIndex(found[0])
+        }
+        refreshTrim()
+        refreshHeader()
+        minimap.repaint()
+    }
+
     Closure loadCategory = { int index ->
         categoryIndex = ((index % categories.size()) + categories.size()) % categories.size()
         def category = categories[categoryIndex]
@@ -2293,6 +2375,8 @@ void showNavigator(Map store, List categories) {
         // Ctrl+Tab toggles back to the previous root, like Alt+Tab does.
         int initial = items.size() > 1 ? 1 : 0
         if (items) selectIndex(initial)
+        search.anchor = initial
+        if (search.open) applySearch()
     }
     categoryLoader[0] = loadCategory
 
@@ -2305,7 +2389,10 @@ void showNavigator(Map store, List categories) {
             loadCategory(categoryIndex)
             // Land on whatever took its place, so a run of deletions needs no re-aiming;
             // at the end of the list, step back instead.
-            if (entries.size() > 0) selectIndex(Math.min(at, entries.size() - 1))
+            List<Integer> found = (List<Integer>) search.matches
+            if (found != null) {
+                if (found) selectIndex(found.find { it >= at } ?: found.last())
+            } else if (entries.size() > 0) selectIndex(Math.min(at, entries.size() - 1))
             refreshTrim()
         }
     })
@@ -2330,6 +2417,60 @@ void showNavigator(Map store, List categories) {
         })
     }
 
+    // Same, for the keys that are text while the search is open. A disabled action does not
+    // consume its keystroke, which then goes on to the field.
+    Closure bindOutsideSearch = { KeyStroke stroke, String name, Closure body ->
+        inputMap.put(stroke, name)
+        actionMap.put(name, new AbstractAction() {
+            @Override
+            boolean isEnabled() { return !search.open }
+            void actionPerformed(ActionEvent e) { body.call() }
+        })
+    }
+
+    Closure openSearch = { String initialText ->
+        pendingPrefix[0] = null
+        if (!search.open) {
+            search.open = true
+            search.anchor = Math.max(0, cursor[0])
+            searchField.visible = true
+            searchField.text = initialText
+        }
+        searchField.requestFocusInWindow()
+        if (!initialText) searchField.selectAll()
+        applySearch()
+    }
+    // The match stays selected, so its label and its neighbours can be looked at.
+    Closure closeSearch = { ->
+        search.open = false
+        minimap.requestFocusInWindow()
+        searchField.visible = false
+        applySearch()
+    }
+    searchField.document.addDocumentListener(new DocumentListener() {
+        void insertUpdate(DocumentEvent e) { applySearch.call() }
+        void removeUpdate(DocumentEvent e) { applySearch.call() }
+        void changedUpdate(DocumentEvent e) { }
+    })
+    // KEY_TYPED and not a binding on the key press: the character would still arrive after
+    // the press, in the field or not depending on how fast the focus moved, and the first
+    // letter would come out doubled or missing.
+    minimap.addKeyListener(new KeyAdapter() {
+        @Override
+        void keyTyped(KeyEvent e) {
+            char typed = e.getKeyChar()
+            if (Character.isISOControl(typed) || e.isControlDown() != e.isAltDown()) return
+            if (search.open) {
+                // The field was asked for but does not have the focus yet.
+                searchField.replaceSelection(String.valueOf(typed))
+                e.consume()
+            } else if (e.isShiftDown() && Character.isLetter(typed)) {
+                openSearch.call(String.valueOf(typed).toLowerCase())
+                e.consume()
+            }
+        }
+    })
+
     Closure leaveCrumbs = {
         // Moving is also the way back from a crumb.
         if (selectedCrumb[0] >= 0) {
@@ -2348,6 +2489,11 @@ void showNavigator(Map store, List categories) {
     Closure moveByRecency = { int delta ->
         if (entries.isEmpty()) return
         leaveCrumbs()
+        List<Integer> found = (List<Integer>) search.matches
+        if (found != null) {
+            if (found) selectIndex(found[(found.indexOf(cursor[0]) + delta + found.size()) % found.size()])
+            return
+        }
         selectIndex((cursor[0] + delta + entries.size()) % entries.size())
     }
 
@@ -2393,7 +2539,18 @@ void showNavigator(Map store, List categories) {
             refreshHeader()
             return
         }
+        if (search.open) {
+            closeSearch()
+            return
+        }
         frame.dispose()
+    }
+    // These would move the caret, and here they belong to the window. 'none' has no action, so
+    // the keystroke goes past the field and reaches the bindings above.
+    [KeyEvent.VK_LEFT, KeyEvent.VK_RIGHT, KeyEvent.VK_UP, KeyEvent.VK_DOWN,
+     KeyEvent.VK_ENTER, KeyEvent.VK_ESCAPE, KeyEvent.VK_TAB].each { int code ->
+        searchField.inputMap.put(KeyStroke.getKeyStroke(code, 0, false), 'none')
+        searchField.inputMap.put(KeyStroke.getKeyStroke(code, KeyEvent.CTRL_DOWN_MASK, false), 'none')
     }
 
     // A label names a position in the recent list: 0 is where you are, 3 is three roots ago.
@@ -2444,8 +2601,16 @@ void showNavigator(Map store, List categories) {
         int code = Character.isDigit(ch) ? (KeyEvent.VK_0 + Character.getNumericValue(ch))
                                          : (KeyEvent.VK_A + (((int) ch) - ((int) ('A' as char))))
         Closure go = { pressSymbol(symbol) }
-        bind(KeyStroke.getKeyStroke(code, KeyEvent.CTRL_DOWN_MASK, false), 'slotCtrl' + symbol, go)
-        bind(KeyStroke.getKeyStroke(code, 0, false), 'slotPlain' + symbol, go)
+        bindOutsideSearch(KeyStroke.getKeyStroke(code, KeyEvent.CTRL_DOWN_MASK, false), 'slotCtrl' + symbol, go)
+        bindOutsideSearch(KeyStroke.getKeyStroke(code, 0, false), 'slotPlain' + symbol, go)
+    }
+    // After the labels, because it takes Ctrl+F over from the label F.
+    bind(KeyStroke.getKeyStroke(KeyEvent.VK_F, KeyEvent.CTRL_DOWN_MASK, false), 'find') { openSearch('') }
+    // Shift+letter with the Ctrl of Ctrl+Tab still down, where no letter is typed.
+    ('A'..'Z').each { String letter ->
+        int code = KeyEvent.VK_A + (((int) letter.charAt(0)) - ((int) ('A' as char)))
+        bindOutsideSearch(KeyStroke.getKeyStroke(code, KeyEvent.CTRL_DOWN_MASK | KeyEvent.SHIFT_DOWN_MASK, false),
+                          'findCtrl' + letter) { openSearch(letter.toLowerCase()) }
     }
 
     /**
@@ -2465,10 +2630,13 @@ void showNavigator(Map store, List categories) {
             if (target != null) activateCrumb(target)   // disposes the frame itself
             return
         }
+        // A search that found nothing leaves nothing to go to: keep the window.
+        if (search.open && selectedItem() == null) return
         activateSelected()
     }
     bindWithAndWithoutCtrl(KeyEvent.VK_ENTER, 'activate', commitSelection)
-    bindWithAndWithoutCtrl(KeyEvent.VK_SPACE, 'activateBySpace', commitSelection)
+    bindOutsideSearch(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, KeyEvent.CTRL_DOWN_MASK, false), 'ctrlSpace', commitSelection)
+    bindOutsideSearch(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0, false), 'plainSpace', commitSelection)
 
     frame.addWindowFocusListener(new WindowAdapter() {
         @Override
