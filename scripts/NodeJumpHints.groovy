@@ -1,7 +1,7 @@
 // Copyright (C) 2026  euu2021 (Github)
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Discussion thread: https://github.com/freeplane/freeplane/discussions/3138
-// Version: 1.0
+// Version: 1.1
 
 /*
  NodeJumpHints: go to any node with one or two keys.
@@ -14,8 +14,11 @@
                            (Ctrl + E does the same, if nothing else uses that shortcut)
    letter(s)               go to that node
    Shift, then letters     add the nodes to the selection; Enter or Esc when done
-   Ctrl, then letter       move the selected nodes there, as children
-   Ctrl twice, then letter bring that node here, as a child of the selected one
+   Ctrl, then letter       move the selected nodes there, as the last children
+   Ctrl twice, then letter bring that node here, as the last child of the selected one
+   , or . then letter      move to an exact place: a comma is above that node, and a second comma makes it
+                           the first child; a full stop is below that node, and a second one makes it the
+                           last child again. After Ctrl twice, the place is the one the node is brought to
    Alt, then letter        draw a connector from the selected node to it
    digit                   open that bookmark of the bookmarks toolbar; Shift, Ctrl and Alt work here too
    arrow keys              scroll half a screen; the letters are dealt again
@@ -27,6 +30,8 @@
 
  Shift, Ctrl and Alt can be tapped before the letter, or held with it (to bring a node here, hold
  Ctrl + Shift). The bar at the bottom lights up the action in force; another tap takes it back.
+ With a place chosen, each label shows it: a triangle up (above) or down (below), or a hook (first child).
+ Where children stand side by side, above and below are left and right, and the triangles say so.
 
  PERMISSIONS
  In Preferences, Plugins, Scripting, all four must be selected: file/read, file/write, network, and execute
@@ -39,7 +44,8 @@
  by a filter are not found, and only the text of the node is searched, not its details, note or attributes.
    nothing typed yet       the places used last, latest first (forgotten when Freeplane is closed)
    Up, Down, Enter         choose and go; Shift, Ctrl and Alt mean the same as with the letters
-   Tab                     from typing to choosing: now a letter takes its row, P and N turn the page
+   Tab                     from typing to choosing: now a letter takes its row, P and N turn the page,
+                           and the comma and the full stop choose the place (while typing: with Ctrl held)
    Page Up, Page Down      turn the page at any time
 
  Moving nodes leaves the view where it is and selects a neighbour of theirs. Every action is one undo step.
@@ -48,11 +54,20 @@
  CHORD_MS, below, is how far apart the two arrows may be pressed, in milliseconds. To see your own timing,
  create an empty file called nodeJumpHints.log in the Freeplane user directory before switching the script on:
  the gaps between opposite arrows are then written there, one number per line and nothing else.
+
+ CHANGELOG
+ ---------
+   1.1 (2027-01-01)
+       Nodes can be moved, or brought, to an exact place: above or below a node, or as its first child. Press
+       the comma or the full stop before the letter.
+   1.0 (2026-12-31)
+       First public version.
 */
 
 import groovy.transform.CompileStatic
 import java.awt.*
 import java.awt.event.*
+import java.awt.geom.Path2D
 import java.awt.geom.RoundRectangle2D
 import java.beans.PropertyChangeListener
 import java.lang.reflect.ReflectPermission
@@ -65,10 +80,14 @@ import org.freeplane.core.resources.ResourceController
 import org.freeplane.core.ui.components.UITools
 import org.freeplane.core.util.HtmlUtils
 import org.freeplane.features.link.LinkController
+import org.freeplane.features.map.FreeNode
 import org.freeplane.features.map.NodeModel
 import org.freeplane.features.map.mindmapmode.InsertionRelation
 import org.freeplane.features.map.mindmapmode.MMapController
 import org.freeplane.features.mode.Controller
+import org.freeplane.features.styles.LogicalStyleController
+import org.freeplane.features.styles.LogicalStyleModel
+import org.freeplane.features.styles.MapStyleModel
 import org.freeplane.view.swing.map.MainView
 import org.freeplane.view.swing.map.MapView
 import org.freeplane.view.swing.map.MapViewScrollPane
@@ -200,6 +219,14 @@ class JumpHints implements KeyEventDispatcher {
             case KeyEvent.VK_RIGHT: if (!swallowed.contains(code)) scroll(code == KeyEvent.VK_LEFT ? -1 : 1, 0); return true
             case KeyEvent.VK_UP: scroll(0, -1); return true
             case KeyEvent.VK_DOWN: scroll(0, 1); return true
+            case KeyEvent.VK_COMMA:
+            case KeyEvent.VK_PERIOD:
+                if (!swallowed.contains(code) && keys.placed(code)) {
+                    // the nodes picked with Shift are now the ones to move
+                    picked = false
+                    showAction()
+                }
+                return true
         }
         if (code >= KeyEvent.VK_NUMPAD0 && code <= KeyEvent.VK_NUMPAD9) code += KeyEvent.VK_0 - KeyEvent.VK_NUMPAD0
         boolean digit = code >= KeyEvent.VK_0 && code <= KeyEvent.VK_9
@@ -283,8 +310,9 @@ class JumpHints implements KeyEventDispatcher {
     private void openSearch() {
         MapView view = mapView
         int action = modifiers
+        Place place = keys.place
         close()
-        search = new JumpSearch(this, view, action)
+        search = new JumpSearch(this, view, action, place)
         search.open()
     }
 
@@ -386,10 +414,10 @@ class JumpHints implements KeyEventDispatcher {
         goTo(node)
     }
 
-    void perform(MapView view, NodeModel target, int action, def bookmark) {
+    void perform(MapView view, NodeModel target, int action, Place where, def bookmark) {
         List<String> here = place(view)
         if (action == 0 && bookmark != null) bookmark.open()
-        else act(view, target, action)
+        else act(view, target, action, where)
         if (ModifierKeys.adds(action) || ModifierKeys.brings(action)) return
         JumpMemory memory = memory(view)
         memory.used(target.createID())
@@ -437,52 +465,71 @@ class JumpHints implements KeyEventDispatcher {
     private void pick(NodeModel target, def bookmark) {
         int action = modifiers
         if (ModifierKeys.adds(action)) {
-            act(mapView, target, action)
+            act(mapView, target, action, Place.LAST)
             picked = true
             typed = ''
             hints = hints.findAll { !it.value.getNode().is(target) } as LinkedHashMap
             repaintLabels()
             return
         }
-        String why = refusal(mapView, target, action)
+        Place where = keys.place
+        String why = refusal(mapView, target, action, where)
         if (why != null) {
             refuse(why)
             return
         }
         MapView view = mapView
         close()
-        perform(view, target, action, bookmark)
+        perform(view, target, action, where, bookmark)
     }
 
     static List<NodeModel> nodesToMove(MapView view) { new ArrayList<NodeModel>(view.getMapSelection().getSortedSelection(true)) }
 
-    static String refusal(MapView view, NodeModel target, int action) {
-        if (ModifierKeys.brings(action)) {
-            NodeModel selected = view.getMapSelection().getSelected()
-            return target.isRoot() || selected.is(target) || selected.isDescendantOf(target) ? 'A node cannot be moved into itself' : null
+    static String refusal(MapView view, NodeModel target, int action, Place where) {
+        boolean brings = ModifierKeys.brings(action)
+        if (!brings && !ModifierKeys.moves(action)) return null
+        NodeModel goal = brings ? view.getMapSelection().getSelected() : target
+        List<NodeModel> moved = brings ? [target] : nodesToMove(view)
+        if (moved.any { it.isRoot() || goal.is(it) || goal.isDescendantOf(it) }) return 'A node cannot be moved into itself'
+        return where.sibling && goal.is(view.getRoot().getNode()) ? 'Nothing can be above or below the root' : null
+    }
+
+    private static void move(List<NodeModel> moved, NodeModel goal, Place where) {
+        if (where == Place.LAST) {
+            mapController().moveNodes(moved, goal, InsertionRelation.AS_CHILD)
+            return
         }
-        if (!ModifierKeys.moves(action)) return null
-        nodesToMove(view).any { it.isRoot() || target.is(it) || target.isDescendantOf(it) } ? 'A node cannot be moved into itself' : null
+        // a free node has its own position, so it would not go to this one; Freeplane does the same for the last child
+        moved.findAll { it.getExtension(FreeNode) != null }.each {
+            Controller.getCurrentModeController().getExtension(FreeNode).undoableDeactivateHook(it)
+            if (MapStyleModel.FLOATING_STYLE == LogicalStyleModel.getStyle(it)) LogicalStyleController.getController().setStyle(it, null)
+        }
+        if (where == Place.FIRST) {
+            mapController().moveNodes(moved, goal, 0)
+            return
+        }
+        mapController().moveNodes(moved, goal, where == Place.ABOVE ? InsertionRelation.AS_SIBLING_BEFORE : InsertionRelation.AS_SIBLING_AFTER)
+        mapController().setSide(moved, goal.getSide())
     }
 
     // Files the selected nodes away: the view stays, and what was next to them is selected.
-    static void moveAndStay(MapView view, NodeModel target) {
+    static void moveAndStay(MapView view, NodeModel target, Place where) {
         def selection = view.getMapSelection()
         List<NodeModel> moved = nodesToMove(view)
         NodeModel next = neighbour(view, moved)
-        mapController().moveNodes(moved, target, InsertionRelation.AS_CHILD)
+        move(moved, target, where)
         selection.selectAsTheOnlyOneSelected(next)
         selection.scrollNodeToVisible(next)
-        say('Moved to: ', target)
+        say("Moved ${where.sibling ? where.text : where == Place.FIRST ? 'to first child of' : 'to'}: ", target)
     }
 
-    static void bring(MapView view, NodeModel wanted) {
+    static void bring(MapView view, NodeModel wanted, Place where) {
         def selection = view.getMapSelection()
         NodeModel here = selection.getSelected()
-        mapController().moveNodes([wanted], here, InsertionRelation.AS_CHILD)
+        move([wanted], here, where)
         selection.selectAsTheOnlyOneSelected(here)
         selection.scrollNodeToVisible(here)
-        say('Brought here: ', wanted)
+        say("Brought here${where == Place.LAST ? '' : ', ' + where.text}: ", wanted)
     }
 
     private static void say(String what, NodeModel node) {
@@ -502,11 +549,11 @@ class JumpHints implements KeyEventDispatcher {
         return found ?: view.getRoot().getNode()
     }
 
-    static void act(MapView view, NodeModel target, int action) {
+    static void act(MapView view, NodeModel target, int action, Place where) {
         def selection = view.getMapSelection()
         if (ModifierKeys.adds(action)) selection.toggleSelected(target)
-        else if (ModifierKeys.brings(action)) bring(view, target)
-        else if (ModifierKeys.moves(action)) moveAndStay(view, target)
+        else if (ModifierKeys.brings(action)) bring(view, target, where)
+        else if (ModifierKeys.moves(action)) moveAndStay(view, target, where)
         else if (action & InputEvent.ALT_DOWN_MASK) LinkController.getController().addConnector(selection.getSelected(), target)
         else goTo(target)
     }
@@ -538,6 +585,21 @@ class JumpMemory {
     }
 }
 
+// Where a moved node goes, seen from the other node.
+@CompileStatic
+enum Place {
+    LAST('last child', false), FIRST('first child', false), ABOVE('above', true), BELOW('below', true)
+    final String text
+    final boolean sibling
+
+    Place(String text, boolean sibling) { this.text = text; this.sibling = sibling }
+
+    Place after(int code) {
+        if (code == KeyEvent.VK_COMMA) return this == ABOVE ? FIRST : ABOVE
+        return this == BELOW ? LAST : BELOW
+    }
+}
+
 // Which action the letters have: the modifier that is held, or else the one that was tapped.
 class ModifierKeys {
     static final int ALL = InputEvent.CTRL_DOWN_MASK | InputEvent.SHIFT_DOWN_MASK | InputEvent.ALT_DOWN_MASK | InputEvent.META_DOWN_MASK
@@ -545,6 +607,7 @@ class ModifierKeys {
     int action = 0
     int latched = 0
     boolean openingKeyHeld = false
+    Place place = Place.LAST
     private int held = 0
     private int tapped = 0
 
@@ -574,10 +637,22 @@ class ModifierKeys {
             int mask = maskOf(code)
             if (latched == mask) latched = moves(mask) ? BRING : 0
             else latched = brings(latched) && moves(mask) ? 0 : mask
+            if (!moves(latched) && !brings(latched)) place = Place.LAST
             tapped = 0
         }
         return update(e)
     }
+
+    // A comma or a full stop: chooses the place, and the move with it unless a node is to be brought.
+    boolean placed(int code) {
+        if (held != 0 && !moves(held) && !brings(held)) return false
+        latched = brings(action) ? BRING : InputEvent.CTRL_DOWN_MASK
+        place = place.after(code)
+        if (held == 0) action = latched
+        return true
+    }
+
+    boolean ctrlHeld() { (held & InputEvent.CTRL_DOWN_MASK) != 0 }
 
     private boolean update(KeyEvent e) {
         int now = e.getModifiersEx() & ALL
@@ -737,11 +812,12 @@ class JumpSearch {
     private JLabel previous
     private JLabel next
 
-    JumpSearch(JumpHints jump, MapView view, int action) {
+    JumpSearch(JumpHints jump, MapView view, int action, Place place) {
         this.jump = jump
         this.view = view
         keys.latched = action
         keys.action = action
+        keys.place = place
     }
 
     void open() {
@@ -920,7 +996,7 @@ class JumpSearch {
         if (nothingTyped() && !recent.isEmpty()) count = count.replace(' found', '') + ' recent'
         Color fill = ModifierKeys.color(keys.action)
         bar.segments = message ? [[text: message, fill: fill]] :
-                KeyBar.actions(keys.action) + [[keys: ['Tab'], text: choosing ? 'type' : 'letters', rule: true], [keys: ['Esc'], text: 'close'], [text: count.toString()]]
+                KeyBar.actions(keys, choosing || keys.ctrlHeld()) + [[keys: ['Tab'], text: choosing ? 'type' : 'letters', rule: true], [keys: ['Esc'], text: 'close'], [text: count.toString()]]
         bar.repaint()
         previous.setIcon(new LetterIcon('P', letterFont(), letterColor()))
         previous.setText('\u25b2 previous page')
@@ -936,7 +1012,8 @@ class JumpSearch {
 
     private void pressed(KeyEvent e) {
         int code = e.getKeyCode()
-        if (keys.pressed(e, !down.add(code))) { message = null; showAction() }
+        boolean fresh = down.add(code)
+        if (keys.pressed(e, !fresh)) { message = null; showAction() }
         switch (code) {
             case KeyEvent.VK_ESCAPE: e.consume(); close(); jump.swallow(code); break
             case KeyEvent.VK_TAB: e.consume(); choosing(!choosing); break
@@ -945,6 +1022,12 @@ class JumpSearch {
             case KeyEvent.VK_UP: e.consume(); step(-1); break
             case KeyEvent.VK_DOWN: e.consume(); step(1); break
             case KeyEvent.VK_ENTER: e.consume(); choose(code); break
+            case KeyEvent.VK_COMMA:
+            case KeyEvent.VK_PERIOD:
+                if (!choosing && !keys.ctrlHeld()) break
+                e.consume()
+                if (fresh && keys.placed(code)) { message = null; showAction() }
+                break
             default: if (choosing && code >= KeyEvent.VK_A && code <= KeyEvent.VK_Z) { e.consume(); letter(code) }
         }
     }
@@ -985,10 +1068,11 @@ class JumpSearch {
         if (chosen == null) return
         NodeModel target = index.nodes[chosen]
         int action = keys.action
-        message = JumpHints.refusal(view, target, action)
+        Place where = keys.place
+        message = JumpHints.refusal(view, target, action, where)
         if (message != null) { showAction(); return }
         if (ModifierKeys.adds(action)) {
-            JumpHints.act(view, target, action)
+            JumpHints.act(view, target, action, Place.LAST)
             message = "${view.getMapSelection().size()} nodes selected     Esc: done".toString()
             dialog?.toFront()
             field.requestFocus()
@@ -998,7 +1082,7 @@ class JumpSearch {
         }
         close()
         if (code != 0) jump.swallow(code)
-        jump.perform(view, target, action, null)
+        jump.perform(view, target, action, where, null)
     }
 }
 
@@ -1137,28 +1221,19 @@ class HintLayer extends JComponent {
         g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
         Font font = new Font(Font.SANS_SERIF, Font.BOLD, Math.round(JumpHints.LABEL_SIZE * UITools.FONT_SCALE_FACTOR) as int)
         int fullHeight = getFontMetrics(font).getHeight()
-        Color fill = ModifierKeys.color(jump.modifiers)
-        jump.hints.each { String label, NodeView view ->
-            if (!label.startsWith(jump.typed)) return
-            String text = label.substring(jump.typed.length())
-            Rectangle r = SwingUtilities.convertRectangle(jump.mapView, jump.bounds(view), this)
-            // zoomed out, the label shrinks with the node, so that labels do not pile up
-            float scale = Math.max(0.69f, Math.min(1f, (r.getHeight() / fullHeight) as float))
-            Font labelFont = font.deriveFont((float) (font.getSize2D() * scale))
-            FontMetrics fm = getFontMetrics(labelFont)
-            int pad = Math.round(fm.getAscent() * 0.3f), h = fm.getAscent() + fm.getDescent()
-            g.setFont(labelFont)
-            int w = Math.max(fm.stringWidth(text) + 2 * pad, h)
-            int x = Math.max(0, Math.min((int) (r.getX() - w * 0.6), getWidth() - w))
-            int y = Math.max(0, Math.min((int) (r.getCenterY() - h / 2), getHeight() - h))
-            g.setColor(fill)
-            g.fillRoundRect(x, y, w, h, pad * 2, pad * 2)
-            g.setColor(new Color(0x33, 0x2b, 0x00))
-            g.drawRoundRect(x, y, w, h, pad * 2, pad * 2)
-            g.setColor(Color.BLACK)
-            g.drawString(text, (int) (x + (w - fm.stringWidth(text)) / 2), y + fm.getAscent())
+        int action = jump.modifiers
+        Color fill = ModifierKeys.color(action)
+        Place place = jump.keys.place
+        boolean marked = place != Place.LAST && ModifierKeys.moves(action)
+        if (place != Place.LAST && ModifierKeys.brings(action)) {
+            NodeView selected = jump.mapView.getNodeView(jump.mapView.getMapSelection().getSelected())
+            if (selected != null && !(place.sibling && selected.isRoot())) drawLabel(g, font, fullHeight, '', selected, place, fill)
         }
-        List<Map> line = jump.message ? [[text: jump.message, fill: fill]] : KeyBar.actions(jump.modifiers) +
+        jump.hints.each { String label, NodeView view ->
+            if (!label.startsWith(jump.typed) || marked && place.sibling && view.isRoot()) return
+            drawLabel(g, font, fullHeight, label.substring(jump.typed.length()), view, marked ? place : null, fill)
+        }
+        List<Map> line = jump.message ? [[text: jump.message, fill: fill]] : KeyBar.actions(jump.keys, true) +
                 [[keys: ['Space'], text: 'search', rule: true], [keys: ['\u232b'], text: 'back'], [keys: ['Tab'], text: 'to and fro']]
         Font barFont = new Font(Font.SANS_SERIF, Font.PLAIN, Math.round(11 * UITools.FONT_SCALE_FACTOR) as int)
         barFont = KeyBar.fitting(this, barFont, line, getWidth() - 2 * barFont.getSize())
@@ -1175,6 +1250,57 @@ class HintLayer extends JComponent {
         g.draw(box)
         g.dispose()
     }
+
+    // The letter stays where it is without a place; the sign of the place goes before it.
+    private void drawLabel(Graphics2D g, Font font, int fullHeight, String text, NodeView view, Place place, Color fill) {
+        Rectangle r = SwingUtilities.convertRectangle(jump.mapView, jump.bounds(view), this)
+        // zoomed out, the label shrinks with the node, so that labels do not pile up
+        float scale = Math.max(0.69f, Math.min(1f, (r.getHeight() / fullHeight) as float))
+        Font labelFont = font.deriveFont((float) (font.getSize2D() * scale))
+        FontMetrics fm = getFontMetrics(labelFont)
+        int pad = Math.round(fm.getAscent() * 0.3f), h = fm.getAscent() + fm.getDescent()
+        g.setFont(labelFont)
+        int letters = text ? Math.max(fm.stringWidth(text) + 2 * pad, h) : 0
+        int sign = place == null ? 0 : text ? h - pad : h
+        int w = letters + sign
+        int x = Math.max(0, Math.min((int) (r.getX() - (letters ?: h) * 0.6 - (text ? sign : 0)), getWidth() - w))
+        int y = Math.max(0, Math.min((int) (r.getCenterY() - h / 2), getHeight() - h))
+        g.setColor(fill)
+        g.fillRoundRect(x, y, w, h, pad * 2, pad * 2)
+        g.setColor(new Color(0x33, 0x2b, 0x00))
+        g.drawRoundRect(x, y, w, h, pad * 2, pad * 2)
+        if (place != null) {
+            g.setColor(ModifierKeys.brings(jump.modifiers) ? new Color(0x75, 0x26, 0x9f) : new Color(0xa8, 0x43, 0x00))
+            NodeView parent = place.sibling ? view.getParentView() : view
+            drawSign(g, place, parent.usesHorizontalLayout(), !place.sibling && view.isTopOrLeft(), x + h / 2, y + h / 2, h * 0.3)
+        }
+        g.setColor(Color.BLACK)
+        g.drawString(text, (int) (x + sign + (letters - fm.stringWidth(text)) / 2), y + fm.getAscent())
+    }
+
+    // A triangle towards the gap, or a hook towards the children; turned over where these stand side by side.
+    private static void drawSign(Graphics2D graphics, Place place, boolean sideBySide, boolean backwards, double x, double y, double size) {
+        Graphics2D g = (Graphics2D) graphics.create()
+        g.translate(x, y)
+        g.scale(size, size)
+        if (sideBySide) g.transform(new java.awt.geom.AffineTransform(0, 1, 1, 0, 0, 0))
+        if (backwards) g.scale(-1, 1)
+        def shape = new Path2D.Double()
+        if (place.sibling) {
+            int up = place == Place.ABOVE ? -1 : 1
+            shape.moveTo(-1, -0.75 * up); shape.lineTo(1, -0.75 * up); shape.lineTo(0, 0.9 * up)
+        }
+        else {
+            g.setStroke(new BasicStroke(0.42f))
+            def hook = new Path2D.Double()
+            hook.moveTo(-0.8, 1); hook.lineTo(-0.8, -0.35); hook.lineTo(0.3, -0.35)
+            g.draw(hook)
+            shape.moveTo(0.1, -1.1); shape.lineTo(1.1, -0.35); shape.lineTo(0.1, 0.4)
+        }
+        shape.closePath()
+        g.fill(shape)
+        g.dispose()
+    }
 }
 
 // The help: drawn keys with what they do; the action in force is lit up.
@@ -1184,10 +1310,14 @@ class KeyBar extends JComponent {
     KeyBar(Font font) { setFont(font) }
 
     // what a letter does, here and in the search
-    static List<Map> actions(int m) {
+    static List<Map> actions(ModifierKeys keys, boolean placeKeys) {
+        int m = keys.action
         String now = ModifierKeys.name(m)
+        String place = ModifierKeys.moves(m) || ModifierKeys.brings(m) ? ': ' + keys.place.text : ''
         [[text: 'go to'], [keys: ['Shift'], text: 'add'], [keys: ['Ctrl'], text: 'move to'], [keys: ['Ctrl', 'Ctrl'], text: 'bring here'],
-         [keys: ['Alt'], text: 'connect']].collect { it.text == now ? it + [fill: ModifierKeys.color(m)] : it }
+         [keys: ['Alt'], text: 'connect']].collect { it.text == now ? it + [text: now + place, fill: ModifierKeys.color(m)] : it } +
+                (!placeKeys ? [] : [[keys: [','], text: keys.place.after(KeyEvent.VK_COMMA).text, rule: true],
+                                    [keys: ['.'], text: keys.place.after(KeyEvent.VK_PERIOD).text]])
     }
 
     static int height(Component c, Font font) { (c.getFontMetrics(font).getHeight() * 1.9) as int }
